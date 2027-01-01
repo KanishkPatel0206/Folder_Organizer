@@ -1,307 +1,488 @@
 """
 folder_organizer_gui.py
 ------------------------
-Folder Auto-Organizer - modern GUI (CustomTkinter)
-
-Give it a folder path, choose which heuristic rules to apply, preview the
-plan (dry run), then execute it. Includes an Undo button for the last run.
-
-Install dependencies:
-    pip install customtkinter
+The folder organizer's window (PySide6). All file work is in organizer_core.py.
 
 Run:
-    python folder_organizer_gui.py
+    python folder_organizer_gui.py                     choose a folder in the window
+    python folder_organizer_gui.py saved_list.json     open a saved list of moves
 
-Requires organizer_core.py to be in the same folder.
-
-Safety notes:
-- Only ever touches files/folders inside the path you provide.
-- Skips any folder that looks like an installed program or dev project
-  (see organizer_core.is_protected_folder for the exact rules).
-- Files are always MOVED, never deleted. Every run writes an undo log.
+Nothing moves until you press the "Move" button, and "Undo last move" puts it back.
 """
 
-import customtkinter as ctk
-from tkinter import filedialog, messagebox
+import sys
+from collections import Counter
 from pathlib import Path
 
-from organizer_core import (
-    build_plan, execute_plan, remove_empty_folders,
-    list_undo_logs, undo_run,
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("blue")
+import organizer_core as core
+
+STYLE = """
+* { font-family: "Segoe UI Variable Text", "Segoe UI"; font-size: 14px; color: #142B3A; }
+QMainWindow, #page, #tabs, #tabsBody { background: #D5DFE3; }
+#title { font-family: Bahnschrift; font-size: 28px; }
+#folderTitle { font-family: Bahnschrift; font-size: 20px; }
+#quiet { color: #38515F; }
+#onFolder { color: #4A3B08; font-size: 13px; }
+QPushButton { background: transparent; border: 1px solid #142B3A; border-radius: 6px; padding: 9px 14px; }
+QPushButton:hover { background: #C3D0D6; }
+QPushButton:focus { border: 2px solid #1F5FA8; padding: 8px 13px; }
+QPushButton:disabled { color: #5B707C; border-color: #93A5AE; }
+#move { background: #142B3A; color: white; padding: 10px 20px; }
+#move:hover { background: #21455C; }
+#move:focus { border: 2px solid #6FB1F2; padding: 9px 19px; }
+#move:disabled { background: #93A5AE; color: #EDF2F4; border-color: #93A5AE; }
+#tab { background: #BFCDD3; border: none; padding: 10px 12px; text-align: left; margin-right: 12px;
+       border-top-left-radius: 8px; border-bottom-left-radius: 8px; }
+#tab:hover { background: #CBD7DC; }
+#tab:checked { background: #F2CF63; margin-right: 0; }
+#tab:focus { border: 2px solid #1F5FA8; padding: 8px 10px; }
+#folder { background: #F2CF63; border-radius: 8px; border-top-left-radius: 0; }
+QListWidget { background: #F2CF63; border: none; outline: none; }
+QListWidget::item { padding: 6px 2px; border-bottom: 1px solid #D9B548; }
+QListWidget::indicator, QCheckBox::indicator { width: 16px; height: 16px; }
+QListWidget::item:selected { background: #E3BC47; color: #142B3A; }
+QScrollArea { border: none; }
+QMessageBox { background: white; }
+"""
+
+STAYING, EMPTY, MOVED, FAILED = "Staying put", "Empty folders", "Moved", "Couldn't move"
 
 
-class OrganizerApp(ctk.CTk):
+def count(n, word="file"):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def count_moves(folder_flags):
+    """'2 folders and 5 files', from one True (folder) or False (file) per item."""
+    flags = list(folder_flags)
+    folders, files = sum(flags), len(flags) - sum(flags)
+    words = [count(folders, "folder")] if folders else []
+    if files or not folders:
+        words.append(count(files))
+    return " and ".join(words)
+
+
+def label(text="", name="", wrap=False):
+    w = QLabel(text)
+    w.setObjectName(name)
+    w.setWordWrap(wrap)
+    w.setTextFormat(Qt.PlainText)      # file names are never treated as formatting
+    return w
+
+
+def breakable(path):
+    """Lets a long path wrap at its folder names."""
+    return str(path).replace("\\", "\\\u200b")
+
+
+def prepare(app):
+    """Same look whatever the Windows theme, with clearly drawn tick boxes."""
+    app.setStyle("Fusion")
+    palette = QPalette(QColor("#D5DFE3"))
+    palette.setColor(QPalette.Base, QColor("white"))
+    palette.setColor(QPalette.Text, QColor("#142B3A"))
+    palette.setColor(QPalette.WindowText, QColor("#142B3A"))
+    palette.setColor(QPalette.Highlight, QColor("#1F5FA8"))
+    app.setPalette(palette)
+
+
+class Organizer(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.title("Folder Auto-Organizer")
-        self.geometry("760x640")
-        self.minsize(680, 560)
+        self.setWindowTitle("Folder organizer")
+        self.resize(980, 720)
+        self.setMinimumSize(720, 520)
+        self.setStyleSheet(STYLE)
 
-        self.current_plan = []
-        self.protected_folders = []
+        self.root = None
+        self.list_path = None      # set when showing a saved list
+        self.plan = core.Plan()
+        self.groups = {}           # tab name -> list of (text, tooltip, key or None)
+        self.skipped = set()       # files you unticked
+        self.chosen_empty = set()  # empty folders you ticked
 
-        self._build_layout()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._main_page())
+        self.stack.addWidget(self._settings_page())
+        self.setCentralWidget(self.stack)
+        self._show_start()
 
-    # ------------------------------------------------------------------
-    def _build_layout(self):
-        pad = {"padx": 16, "pady": 8}
+    # ---- layout ----------------------------------------------------------
+    def _button(self, text, action, name=""):
+        b = QPushButton(text)
+        b.setObjectName(name)
+        b.clicked.connect(lambda: action())
+        return b
 
-        # --- Header ---
-        header = ctk.CTkLabel(
-            self, text="Folder Auto-Organizer",
-            font=ctk.CTkFont(size=22, weight="bold")
-        )
-        header.pack(pady=(20, 0))
+    def _main_page(self):
+        page = QWidget(objectName="page")
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(14)
 
-        subtitle = ctk.CTkLabel(
-            self, text="Point it at a folder. It only ever touches files inside that folder.",
-            font=ctk.CTkFont(size=12), text_color="gray60"
-        )
-        subtitle.pack(pady=(0, 10))
+        top = QHBoxLayout()
+        words = QVBoxLayout()
+        words.setSpacing(2)
+        self.title = label(name="title", wrap=True)
+        self.subtitle = label(name="quiet", wrap=True)
+        words.addWidget(self.title)
+        words.addWidget(self.subtitle)
+        top.addLayout(words, 1)
+        self.choose_button = self._button("Choose folder", self.choose_folder)
+        top.addWidget(self.choose_button)
+        top.addWidget(self._button("Open saved list", self.choose_list))
+        self.settings_button = self._button("Sorting rules", lambda: self.stack.setCurrentIndex(1))
+        top.addWidget(self.settings_button)
+        outer.addLayout(top)
 
-        # --- Folder picker ---
-        folder_frame = ctk.CTkFrame(self)
-        folder_frame.pack(fill="x", **pad)
+        self.start = QWidget()
+        start = QVBoxLayout(self.start)
+        start.setContentsMargins(0, 8, 0, 0)
+        start.setSpacing(16)
+        self.start_note = label(wrap=True)
+        start.addWidget(self.start_note)
+        start.addWidget(self._button("Choose folder", self.choose_folder, "move"), 0, Qt.AlignLeft)
+        start.addStretch(1)
+        outer.addWidget(self.start, 1)
 
-        self.folder_var = ctk.StringVar()
-        folder_entry = ctk.CTkEntry(
-            folder_frame, textvariable=self.folder_var,
-            placeholder_text="Choose a folder to organize...", height=36
-        )
-        folder_entry.pack(side="left", fill="x", expand=True, padx=(12, 8), pady=10)
+        self.preview = QWidget()
+        middle = QHBoxLayout(self.preview)
+        middle.setContentsMargins(0, 0, 0, 0)
+        middle.setSpacing(0)
+        self.tabs_body = QWidget(objectName="tabsBody")
+        self.tabs_layout = QVBoxLayout(self.tabs_body)
+        self.tabs_layout.setContentsMargins(0, 0, 0, 0)
+        self.tabs_layout.setSpacing(4)
+        self.tab_buttons = QButtonGroup(self)
+        self.tab_scroll = QScrollArea(objectName="tabs")
+        self.tab_scroll.setWidgetResizable(True)
+        self.tab_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.tab_scroll.setWidget(self.tabs_body)
+        self.tab_scroll.setFixedWidth(290)
+        middle.addWidget(self.tab_scroll)
 
-        browse_btn = ctk.CTkButton(folder_frame, text="Browse", width=90, command=self.browse_folder)
-        browse_btn.pack(side="left", padx=(0, 12), pady=10)
+        folder = QFrame(objectName="folder")
+        inside = QVBoxLayout(folder)
+        inside.setContentsMargins(20, 16, 12, 12)
+        self.folder_title = label(name="folderTitle", wrap=True)
+        self.folder_note = label(name="onFolder", wrap=True)
+        self.files = QListWidget()
+        self.files.setTextElideMode(Qt.ElideMiddle)
+        self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.files.itemChanged.connect(self._ticked)
+        for w in (self.folder_title, self.folder_note):
+            inside.addWidget(w)
+        inside.addWidget(self.files, 1)
+        middle.addWidget(folder, 1)
+        outer.addWidget(self.preview, 1)
 
-        # --- Rules ---
-        rules_frame = ctk.CTkFrame(self)
-        rules_frame.pack(fill="x", **pad)
+        bottom = QHBoxLayout()
+        self.move_button = self._button("Move files", self.move_files, "move")
+        self.undo_button = self._button("Undo last move", self.undo)
+        self.status = label(name="quiet", wrap=True)
+        self.status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        bottom.addWidget(self.move_button)
+        bottom.addWidget(self.undo_button)
+        bottom.addSpacing(8)
+        bottom.addWidget(self.status, 1)
+        outer.addLayout(bottom)
+        return page
 
-        rules_title = ctk.CTkLabel(rules_frame, text="Rules", font=ctk.CTkFont(size=14, weight="bold"))
-        rules_title.grid(row=0, column=0, columnspan=4, sticky="w", padx=12, pady=(10, 4))
+    def _settings_page(self):
+        page = QWidget(objectName="page")
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(12)
+        outer.addWidget(label("Sorting rules", "title"))
+        outer.addWidget(label("These apply when you choose a folder. A saved list ignores them.", "quiet"))
+        self.rules = {}
+        for key, text, on in (
+            ("extension_sort", "Sort by file type", True),
+            ("screenshots", "Put screenshots together", True),
+            ("finance", "Put invoices and receipts together", True),
+            ("group_related", "Keep files with the same name together", True),
+            ("large_files", "Put very large files together", True),
+            ("age_archive", "Archive old files by month", False),
+            ("catch_all_other", "Put everything else in Other", True),
+        ):
+            self.rules[key] = QCheckBox(text)
+            self.rules[key].setChecked(on)
+            outer.addWidget(self.rules[key])
+        form = QFormLayout()
+        self.large_mb, self.age_days = QDoubleSpinBox(), QDoubleSpinBox()
+        for box, value, suffix in ((self.large_mb, 1024, " MB"), (self.age_days, 90, " days")):
+            box.setDecimals(0)
+            box.setRange(1, 1_000_000)
+            box.setValue(value)
+            box.setSuffix(suffix)
+            box.setFixedWidth(140)
+        form.addRow("Very large means at least", self.large_mb)
+        form.addRow("Old means not changed for", self.age_days)
+        outer.addLayout(form)
+        outer.addStretch(1)
+        row = QHBoxLayout()
+        row.addWidget(self._button("Use these rules", self._rules_done, "move"))
+        row.addStretch(1)
+        outer.addLayout(row)
+        return page
 
-        self.var_extension = ctk.BooleanVar(value=True)
-        self.var_screenshots = ctk.BooleanVar(value=True)
-        self.var_finance = ctk.BooleanVar(value=True)
-        self.var_group_related = ctk.BooleanVar(value=True)
-        self.var_large_files = ctk.BooleanVar(value=True)
-        self.var_age_archive = ctk.BooleanVar(value=False)
-        self.var_catch_all = ctk.BooleanVar(value=True)
+    def _rules_done(self):
+        self.stack.setCurrentIndex(0)
+        if self.root and not self.list_path:
+            self.open_folder(self.root)      # a changed rule always means a new preview
 
-        checks = [
-            ("Sort by file type", self.var_extension),
-            ("Detect screenshots", self.var_screenshots),
-            ("Detect invoices/receipts", self.var_finance),
-            ("Group related files (same name)", self.var_group_related),
-            ("Flag large files", self.var_large_files),
-            ("Archive old files", self.var_age_archive),
-            ("Move leftovers to 'Other'", self.var_catch_all),
-        ]
-        for i, (label, var) in enumerate(checks):
-            row = 1 + i // 2
-            col = i % 2
-            cb = ctk.CTkCheckBox(rules_frame, text=label, variable=var)
-            cb.grid(row=row, column=col * 2, columnspan=2, sticky="w", padx=12, pady=4)
+    def current_rules(self):
+        return {**{k: box.isChecked() for k, box in self.rules.items()},
+                "large_file_mb": self.large_mb.value(), "age_days": self.age_days.value()}
 
-        # Thresholds row
-        thresh_row = (1 + len(checks) // 2) + 1
-        ctk.CTkLabel(rules_frame, text="Large file threshold (MB):").grid(
-            row=thresh_row, column=0, sticky="w", padx=12, pady=(10, 10)
-        )
-        self.large_mb_var = ctk.StringVar(value="1024")
-        ctk.CTkEntry(rules_frame, textvariable=self.large_mb_var, width=80).grid(
-            row=thresh_row, column=1, sticky="w", pady=(10, 10)
-        )
-
-        ctk.CTkLabel(rules_frame, text="Archive files older than (days):").grid(
-            row=thresh_row, column=2, sticky="w", padx=12, pady=(10, 10)
-        )
-        self.age_days_var = ctk.StringVar(value="90")
-        ctk.CTkEntry(rules_frame, textvariable=self.age_days_var, width=80).grid(
-            row=thresh_row, column=3, sticky="w", pady=(10, 10)
-        )
-
-        # --- Action buttons ---
-        action_frame = ctk.CTkFrame(self, fg_color="transparent")
-        action_frame.pack(fill="x", **pad)
-
-        self.preview_btn = ctk.CTkButton(
-            action_frame, text="Preview (Dry Run)", height=38, command=self.run_preview
-        )
-        self.preview_btn.pack(side="left", padx=(12, 8))
-
-        self.execute_btn = ctk.CTkButton(
-            action_frame, text="Organize Now", height=38, state="disabled",
-            fg_color="#2fa572", hover_color="#248a5c", command=self.run_execute
-        )
-        self.execute_btn.pack(side="left", padx=8)
-
-        self.cleanup_var = ctk.BooleanVar(value=True)
-        cleanup_cb = ctk.CTkCheckBox(
-            action_frame, text="Remove empty folders after", variable=self.cleanup_var
-        )
-        cleanup_cb.pack(side="left", padx=8)
-
-        self.undo_btn = ctk.CTkButton(
-            action_frame, text="Undo Last Run", height=38, fg_color="#b3491f",
-            hover_color="#943c19", command=self.run_undo
-        )
-        self.undo_btn.pack(side="right", padx=(8, 12))
-
-        # --- Results ---
-        results_label = ctk.CTkLabel(self, text="Plan / Results", font=ctk.CTkFont(size=13, weight="bold"))
-        results_label.pack(anchor="w", padx=20, pady=(6, 0))
-
-        self.results_box = ctk.CTkTextbox(self, font=ctk.CTkFont(family="Consolas", size=12))
-        self.results_box.pack(fill="both", expand=True, padx=16, pady=(4, 8))
-        self.results_box.insert("1.0", "Choose a folder and click 'Preview (Dry Run)' to see what would happen.")
-        self.results_box.configure(state="disabled")
-
-        # --- Status bar ---
-        self.status_var = ctk.StringVar(value="Idle")
-        status_bar = ctk.CTkLabel(self, textvariable=self.status_var, text_color="gray60", anchor="w")
-        status_bar.pack(fill="x", padx=20, pady=(0, 10))
-
-    # ------------------------------------------------------------------
-    def browse_folder(self):
-        path = filedialog.askdirectory()
+    # ---- opening ---------------------------------------------------------
+    def choose_folder(self):
+        path = QFileDialog.getExistingDirectory(self, "Choose a folder to tidy", str(self.root or ""))
         if path:
-            self.folder_var.set(path)
+            self.open_folder(Path(path))
 
-    def _get_rules(self):
-        try:
-            large_mb = float(self.large_mb_var.get())
-        except ValueError:
-            large_mb = 1024
-        try:
-            age_days = float(self.age_days_var.get())
-        except ValueError:
-            age_days = 90
+    def choose_list(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open a saved list", "", "Saved lists (*.json)")
+        if path:
+            self.open_list(Path(path))
 
-        return {
-            "extension_sort": self.var_extension.get(),
-            "screenshots": self.var_screenshots.get(),
-            "finance": self.var_finance.get(),
-            "group_related": self.var_group_related.get(),
-            "large_files": self.var_large_files.get(),
-            "large_file_mb": large_mb,
-            "age_archive": self.var_age_archive.get(),
-            "age_days": age_days,
-            "catch_all_other": self.var_catch_all.get(),
+    def open_folder(self, folder):
+        self.root, self.list_path, self.plan = Path(folder).resolve(), None, core.Plan()
+        try:
+            self.plan = core.build_plan(self.root, self.current_rules())
+        except (core.UnsafeFolder, OSError) as error:
+            self._show_message("This folder can't be sorted", str(error), "Choose a different folder.")
+            return
+        self._show_preview(str(self.root))
+
+    def open_list(self, path):
+        self.root, self.list_path, self.plan = None, Path(path), core.Plan()
+        try:
+            self.root, self.plan = core.load_plan(self.list_path)
+        except (OSError, ValueError, KeyError, TypeError):
+            self._show_message("This list can't be opened", str(path), "Choose a list saved for this app.")
+            return
+        self._show_preview(f"{self.list_path.name}, for files in {self.root}")
+
+    # ---- showing ---------------------------------------------------------
+    def _show_start(self):
+        self._show_message("Choose a folder to tidy", "You'll see where each file would go before anything moves.",
+                           "Only loose files move. Folders, projects and hidden files stay where they are.")
+
+    def _show_message(self, title, subtitle, note):
+        self.title.setText(title)
+        self.subtitle.setText(breakable(subtitle))
+        self.groups = {}
+        self._fill_tabs()
+        self.start_note.setText(note)
+        self.status.setText("")
+        self._refresh_buttons()
+
+    def _show_preview(self, where):
+        self.skipped, self.chosen_empty = set(), set()
+        parents = {m["source"].parent for m in self.plan.moves}
+        groups = {}
+        for m in sorted(self.plan.moves, key=lambda m: m["rule"].lower()):
+            text = m["source"].name
+            if m["renamed"]:
+                text += f"   (will be named {m['dest'].name})"
+            notes = ["folder"] if m.get("folder") else []
+            if len(parents) > 1 and m["source"].parent != self.root:
+                notes.append(f"from {m['source'].parent.relative_to(self.root)}")
+            if notes:
+                text += f"   ({', '.join(notes)})"
+            groups.setdefault(m["rule"], []).append((text, f"{m['source']}\nto {m['dest']}", m["source"]))
+        if self.plan.staying:
+            groups[STAYING] = [(f"{p.name}: {why}", str(p), None) for p, why in self.plan.staying]
+        if self.plan.empty_folders:
+            groups[EMPTY] = [(str(p.relative_to(self.root)), str(p), p) for p in self.plan.empty_folders]
+        self.groups = groups
+        self.subtitle.setText(breakable(where))
+        self._fill_tabs()
+        self.status.setText("Preview only. Nothing has moved.")
+        self._refresh_buttons()
+
+    def _fill_tabs(self):
+        for b in self.tab_buttons.buttons():
+            self.tab_buttons.removeButton(b)
+        while self.tabs_layout.count():
+            item = self.tabs_layout.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        short = Counter(Path(g).name for g in self.groups)
+        for name in self.groups:
+            b = QPushButton(objectName="tab")
+            b.setCheckable(True)
+            b.setProperty("group", name)
+            b.setProperty("short", Path(name).name if short[Path(name).name] == 1 else name)
+            b.setToolTip(name)
+            b.setMinimumSize(QSize(0, 42))
+            row = QHBoxLayout(b)
+            row.setContentsMargins(12, 0, 24, 0)
+            text = label(b.fontMetrics().elidedText(b.property("short"), Qt.ElideMiddle, 190))
+            b.number = label()
+            for part in (text, b.number):
+                part.setAttribute(Qt.WA_TransparentForMouseEvents)
+            row.addWidget(text, 1)
+            row.addWidget(b.number)
+            b.clicked.connect(lambda _=False, n=name: self._open_tab(n))
+            self.tab_buttons.addButton(b)
+            self.tabs_layout.addWidget(b)
+        self.tabs_layout.addStretch(1)
+        self.files.clear()
+        showing = bool(self.groups)
+        self.preview.setVisible(showing)
+        self.start.setVisible(not showing)
+        for w in (self.choose_button, self.move_button):
+            w.setVisible(showing)
+        self._refresh_counts()
+        if self.groups:
+            self.tab_buttons.buttons()[0].setChecked(True)
+            self._open_tab(next(iter(self.groups)))
+
+    def _open_tab(self, name):
+        notes = {
+            STAYING: "These won't be touched.",
+            EMPTY: "Tick the ones you want removed. Undo brings them back.",
+            FAILED: "These are still where they were.",
+            MOVED: "Undo last move puts these back.",
         }
+        self.folder_title.setText(name if name in notes else Path(name).name)
+        self.folder_note.setText(notes.get(name) or breakable(self.root / name))
+        self.files.blockSignals(True)
+        self.files.clear()
+        for text, tip, key in self.groups[name]:
+            item = QListWidgetItem(text)
+            item.setToolTip(tip)
+            if key is not None:
+                item.setData(Qt.UserRole, str(key))
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                on = key in self.chosen_empty if name == EMPTY else key not in self.skipped
+                item.setCheckState(Qt.Checked if on else Qt.Unchecked)
+            self.files.addItem(item)
+        self.files.blockSignals(False)
 
-    def _set_results_text(self, text):
-        self.results_box.configure(state="normal")
-        self.results_box.delete("1.0", "end")
-        self.results_box.insert("1.0", text)
-        self.results_box.configure(state="disabled")
-
-    def _validate_folder(self):
-        folder = self.folder_var.get().strip()
-        if not folder:
-            messagebox.showwarning("No folder", "Please choose a folder first.")
-            return None
-        path = Path(folder)
-        if not path.exists() or not path.is_dir():
-            messagebox.showerror("Invalid folder", "That folder doesn't exist.")
-            return None
-        return path
-
-    # ------------------------------------------------------------------
-    def run_preview(self):
-        root = self._validate_folder()
-        if root is None:
-            return
-
-        self.status_var.set("Scanning...")
-        self.update_idletasks()
-
-        rules = self._get_rules()
-        plan, protected = build_plan(root, rules)
-        self.current_plan = plan
-        self.protected_folders = protected
-
-        lines = []
-        if protected:
-            lines.append("PROTECTED FOLDERS (left alone - look like software/projects):")
-            for p in protected:
-                lines.append(f"   - {p.name}")
-            lines.append("")
-
-        if not plan:
-            lines.append("No files matched the active rules. Nothing to do.")
+    def _ticked(self, item):
+        key, on = Path(item.data(Qt.UserRole)), item.checkState() == Qt.Checked
+        if key in self.plan.empty_folders:
+            (self.chosen_empty.add if on else self.chosen_empty.discard)(key)
         else:
-            lines.append(f"PLANNED MOVES ({len(plan)} files):")
-            for item in plan:
-                rel_dest = item["dest"].relative_to(root)
-                lines.append(f"   {item['source'].name}  ->  {rel_dest}   [{item['rule']}]")
+            (self.skipped.discard if on else self.skipped.add)(key)
+        self._refresh_counts()
+        self._refresh_buttons()
 
-        self._set_results_text("\n".join(lines))
-        self.execute_btn.configure(state="normal" if plan else "disabled")
-        self.status_var.set(f"Preview ready - {len(plan)} planned moves, {len(protected)} protected folders skipped.")
+    def _refresh_counts(self):
+        for b in self.tab_buttons.buttons():
+            rows, name = self.groups[b.property("group")], b.property("group")
+            n = sum(k in self.chosen_empty for *_, k in rows) if name == EMPTY else \
+                sum(k is None or k not in self.skipped for *_, k in rows)
+            b.number.setText(f"{n} of {len(rows)}" if n != len(rows) else str(n))
+            b.setAccessibleName(f"{name}, {b.number.text()}")
 
-    def run_execute(self):
-        root = self._validate_folder()
-        if root is None or not self.current_plan:
+    def _selected(self):
+        return [m for m in self.plan.moves if m["source"] not in self.skipped]
+
+    def _action_words(self):
+        moves, folders = [bool(m.get("folder")) for m in self._selected()], len(self.chosen_empty)
+        words = [f"Move {count_moves(moves)}"] if moves or not folders else []
+        if folders:
+            words.append(f"{'remove' if words else 'Remove'} {count(folders, 'empty folder')}")
+        return " and ".join(words)
+
+    def _refresh_buttons(self):
+        ready = bool(self._selected() or self.chosen_empty)
+        self.move_button.setEnabled(ready)
+        self.move_button.setText(self._action_words() if ready else "Move files")
+        if self.plan.moves or self.plan.staying or self.plan.empty_folders:
+            chosen = [bool(m.get("folder")) for m in self._selected()]
+            self.title.setText(f"{count_moves(chosen)} to put away" if chosen else "Nothing to put away")
+        can_undo = bool(self.root and core.list_undo_logs(self.root))
+        self.undo_button.setEnabled(can_undo)
+        self.undo_button.setVisible(can_undo or bool(self.groups))
+
+    # ---- doing -----------------------------------------------------------
+    def _confirm(self, title, text, action):
+        box = QMessageBox(QMessageBox.NoIcon, title, text, parent=self)
+        box.setTextFormat(Qt.PlainText)
+        yes = box.addButton(action, QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton("Cancel", QMessageBox.RejectRole))
+        box.exec()
+        return box.clickedButton() is yes
+
+    def move_files(self):
+        words = self._action_words()
+        if not self._confirm("Move files", f"{words} in {self.root}?", words):
             return
-
-        confirm = messagebox.askyesno(
-            "Confirm",
-            f"Move {len(self.current_plan)} files inside:\n{root}\n\nContinue?"
-        )
-        if not confirm:
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result = core.execute_plan(self.root, self._selected(), self.chosen_empty)
+        except OSError as error:
+            self.status.setText(f"Stopped. The undo log couldn't be saved: {error.strerror or error}. "
+                                "Check the folder, then undo if anything moved.")
+            self._refresh_buttons()
             return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._show_result(result)
 
-        self.status_var.set("Organizing...")
-        self.update_idletasks()
+    def _show_result(self, result):
+        self.plan, self.skipped, self.chosen_empty = core.Plan(), set(), set()
+        self.groups = {}
+        if result.failed:
+            self.groups[FAILED] = [(f"{p.name}: {why}", str(p), None) for p, why in result.failed]
+        if result.moved:
+            self.groups[MOVED] = [(f"{d.name}   (now in {d.parent.relative_to(self.root)})",
+                                   f"{s}\nto {d}", None) for s, d in result.moved]
+        self.title.setText(f"{count_moves(d.is_dir() for _, d in result.moved)} moved")
+        self._fill_tabs()
+        parts = [f"Removed {count(len(result.removed_folders), 'empty folder')}."] if result.removed_folders else []
+        if result.failed:
+            parts.append(f"{len(result.failed)} couldn't be done. The reasons are listed.")
+        self.status.setText(" ".join(parts) or "Everything moved.")
+        self._refresh_buttons()
 
-        executed, log_path = execute_plan(root, self.current_plan)
-
-        removed = []
-        if self.cleanup_var.get():
-            protected_names = {p.name for p in self.protected_folders}
-            removed = remove_empty_folders(root, protected_names)
-
-        lines = [f"Done. Moved {len(executed)} files."]
-        if log_path:
-            lines.append(f"Undo log saved: {log_path.name}")
-        if removed:
-            lines.append(f"\nRemoved {len(removed)} empty folders:")
-            for r in removed:
-                lines.append(f"   - {r}")
-
-        self._set_results_text("\n".join(lines))
-        self.execute_btn.configure(state="disabled")
-        self.current_plan = []
-        self.status_var.set("Organizing complete.")
-
-    def run_undo(self):
-        root = self._validate_folder()
-        if root is None:
-            return
-
-        logs = list_undo_logs(root)
+    def undo(self):
+        logs = core.list_undo_logs(self.root) if self.root else []
         if not logs:
-            messagebox.showinfo("Nothing to undo", "No previous run found for this folder.")
+            self._refresh_buttons()
             return
-
-        latest = logs[0]
-        confirm = messagebox.askyesno(
-            "Undo last run",
-            f"This will reverse the most recent organize run:\n{latest.name}\n\nContinue?"
-        )
-        if not confirm:
+        if not self._confirm("Undo last move", f"Put back the files from the last move in {self.root}?",
+                             "Undo last move"):
             return
+        try:
+            result = core.undo_run(self.root, logs[0])
+        except (OSError, ValueError, KeyError) as error:
+            self.status.setText(f"The undo log can't be read: {error}")
+            return
+        self.open_list(self.list_path) if self.list_path else self.open_folder(self.root)
+        message = f"{count_moves(p.is_dir() for p in result.restored)} put back."
+        if result.problems:
+            path, why = result.problems[0]
+            message += f" {len(result.problems)} couldn't be, including {path.name}: {why}."
+            if not result.complete:
+                message += " Fix that, then undo again."
+        self.status.setText(message)
 
-        reverted = undo_run(root, latest)
-        self._set_results_text(f"Reverted {len(reverted)} files back to their original locations.")
-        self.status_var.set("Undo complete.")
+
+def main():
+    app = QApplication(sys.argv)
+    prepare(app)
+    window = Organizer()
+    if len(sys.argv) > 1:
+        target = Path(sys.argv[1])
+        window.open_folder(target) if target.is_dir() else window.open_list(target)
+    window.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-    app = OrganizerApp()
-    app.mainloop()
+    main()
